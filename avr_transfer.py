@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """avr_transfer.py - upload an Audyssey .ady calibration to a Denon/Marantz receiver over the LAN.
 
-The receiver's CURRENT distances, levels, crossovers and speaker sizes are read via telnet and sent
-back unchanged, so a transfer only replaces the EQ filters. Frame formats live in meq_protocol.py;
-the filter design comes from a pluggable backend (see --backend).
+By default, the transfer uses the receiver's current speaker settings. Use --settings ady to restore
+speaker settings from the calibration, and --preset to target a speaker preset explicitly.
 
     python avr_transfer.py plan  my.ady --host 192.168.1.50          # dry run (read-only queries)
     python avr_transfer.py send  my.ady --host 192.168.1.50 --yes    # really write
@@ -13,6 +12,7 @@ refused unless --experimental is given. Use at your own risk; see README.
 """
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import importlib
 import json
 import socket
@@ -36,6 +36,12 @@ CHANNELS = {
 }
 TESTED_CHANNELS = {"FL", "FR", "C", "SLA", "SRA"}
 SIZE = {"LAR": "L", "SMA": "S"}
+QUERY_FIELDS = {
+    "GET_AVRINF": "Ifver DType CoefWaitTime ADC SysDelay EQType SWLvMatch LFC Auro Upgrade DolbyVersion",
+    "GET_AVRSTS": "HPPlug Mic AmpAssign AssignBin ChSetup BTTXStatus SpPreset SWSetup",
+}
+SPEAKER_QUERIES = ("SSSDE ?", "SSLEV ?", "SSCFR ?", "SSSPC ?",
+                   "PSDYNEQ ?", "PSDYNVOL ?", "PSREFLEV ?", "PSMULTEQ: ?")
 
 
 # ------------------------------------------------------------------ network
@@ -43,8 +49,8 @@ SIZE = {"LAR": "L", "SMA": "S"}
 class Calibration:
     """Connection to the receiver's calibration port."""
 
-    def __init__(self, host):
-        self.sock = socket.create_connection((host, AVR_PORT), timeout=ACK_TIMEOUT)
+    def __init__(self, host, port=AVR_PORT):
+        self.sock = socket.create_connection((host, port), timeout=ACK_TIMEOUT)
         self.buf = b""
 
     def close(self):
@@ -54,10 +60,12 @@ class Calibration:
         while True:
             if len(self.buf) >= 3:
                 total = struct.unpack(">H", self.buf[1:3])[0]
+                if total < 19:
+                    raise RuntimeError(f"invalid calibration frame length: {total}")
                 if len(self.buf) >= total:
                     frame, self.buf = self.buf[:total], self.buf[total:]
                     return proto.parse_frame(frame)
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
             self.sock.settimeout(remaining)
@@ -71,17 +79,21 @@ class Calibration:
 
     def query(self, command):
         """Send a GET_* command and return its JSON reply."""
-        self.sock.sendall(proto.build_frame(command))
-        reply = self._next_frame(time.time() + ACK_TIMEOUT)
+        fields = QUERY_FIELDS.get(command, "").split()
+        params = json.dumps(dict.fromkeys(fields, "?"), separators=(",", ":")) if fields else b""
+        self.sock.sendall(proto.build_frame(command, params))
+        reply = self._next_frame(time.monotonic() + ACK_TIMEOUT)
         if not reply or reply["command"] != command:
             raise RuntimeError(f"{command}: no reply")
+        if not reply["checksum_ok"]:
+            raise RuntimeError(f"{command}: corrupt reply")
         return json.loads(reply["params"])
 
     def send(self, frame, label):
         """Send one frame and wait for ACK; NACK or garbage raises."""
         self.sock.sendall(frame)
-        hard = time.time() + ACK_HARD_LIMIT
-        deadline = min(time.time() + ACK_TIMEOUT, hard)
+        hard = time.monotonic() + ACK_HARD_LIMIT
+        deadline = min(time.monotonic() + ACK_TIMEOUT, hard)
         while True:
             reply = self._next_frame(deadline)
             if reply is None:
@@ -92,7 +104,7 @@ class Calibration:
             if status == "ACK":
                 return
             if status == "INPROGRESS":
-                deadline = min(time.time() + ACK_TIMEOUT, hard)
+                deadline = min(time.monotonic() + ACK_TIMEOUT, hard)
                 continue
             raise RuntimeError(f"{label}: receiver answered {status}" + (f" ({detail})" if detail else ""))
 
@@ -121,18 +133,50 @@ def telnet(host, commands):
     return out
 
 
-def read_state(host):
-    """Read-only snapshot of everything the transfer depends on."""
-    cal = Calibration(host)
+def read_state(host, *, port=AVR_PORT, settings_source="receiver", query_preset=False):
+    """Read-only snapshot of the active preset."""
+    cal = Calibration(host, port)
     try:
         info = cal.query("GET_AVRINF")
+        if not info.get("Ifver"):
+            raise ValueError("the receiver did not report its Audyssey interface version")
         time.sleep(0.2)
         status = cal.query("GET_AVRSTS")
     finally:
         cal.close()
-    tel = telnet(host, ["SSSDE ?", "SSLEV ?", "SSCFR ?", "SSSPC ?",
-                        "PSDYNEQ ?", "PSDYNVOL ?", "PSREFLEV ?", "PSMULTEQ: ?"])
-    return {"info": info, "status": status, "telnet": tel}
+    commands = SPEAKER_QUERIES if settings_source == "receiver" else ()
+    if query_preset:
+        commands = ("SPPR ?", *commands)
+    replies = telnet(host, commands) if commands else {}
+    return {"info": info, "status": status, "telnet": replies}
+
+
+def active_preset(replies):
+    """Parse the active preset from a Telnet SPPR status query."""
+    presets = {line.strip() for line in replies.get("SPPR ?", ())} & {"SPPR 1", "SPPR 2"}
+    if len(presets) != 1:
+        raise ValueError("the receiver did not report a single active speaker preset")
+    return int(presets.pop()[-1])
+
+
+def require_preset(replies, requested):
+    """Confirm a snapshot or a fresh reply belongs to the requested preset."""
+    current = active_preset(replies)
+    if current != requested:
+        raise ValueError(f"speaker preset {current} is active; expected preset {requested}")
+
+
+def select_preset(host, requested):
+    """Select a speaker preset and verify it with a fresh query."""
+    telnet(host, [f"SPPR {requested}"])
+    deadline = time.monotonic() + 4
+    while True:
+        try:
+            require_preset(telnet(host, ["SPPR ?"]), requested)
+            return
+        except ValueError:
+            if time.monotonic() >= deadline:
+                raise
 
 
 def prepare_receiver(host):
@@ -170,12 +214,26 @@ def speaker_settings(state, channels):
                     "level_db": int(raw) / (10 if len(raw) == 3 else 1) - 50,
                     "size": size,
                     # Large speakers may report non-numeric values (e.g. TRR); "F" is sent for them
-                    "crossover": "F" if size == "L" else str(int(xo))}
+                    "crossover": "F" if size == "L" else proto.crossover_code_from_hz(int(xo))}
     return out
 
 
 def check_supported(info, status, ady, experimental):
     problems = []
+    interface = info.get("Ifver")
+    file_interface = ady.get("interfaceVersion")
+    if interface is not None:
+        try:
+            supported = Decimal(str(interface)) == Decimal("0.08")
+            matches = file_interface is None or Decimal(str(file_interface)) == Decimal(str(interface))
+        except InvalidOperation as error:
+            raise ValueError(f"invalid Audyssey interface version: receiver {interface}, .ady {file_interface}") from error
+        if not (supported and matches):
+            raise ValueError(f"Audyssey interface mismatch: receiver {interface}, .ady {file_interface}")
+    if "Auro" in info and "auro" in ady and info["Auro"] != ady["auro"]:
+        raise ValueError("the receiver and .ady disagree on Auro support")
+    if status.get("HPPlug") is True:
+        raise ValueError("unplug headphones from the receiver before transferring a calibration")
     if info.get("EQType") != "MultEQXT":
         problems.append(f"MultEQ type {info.get('EQType')} (only MultEQXT is implemented)")
     if info.get("DType") != "FixedA":
@@ -209,24 +267,31 @@ def load_backend(name):
         sys.exit(f"filter backend '{name}' not available: {e}")
 
 
-def build_plan(ady_path, state, backend, experimental=False):
+def load_ady(path):
+    with open(path, encoding="utf-8-sig") as file:
+        return json.load(file)
+
+
+def build_plan(ady_path, state, backend, experimental=False, *, settings_source="receiver"):
     """Every frame of the transfer in order: [(label, frame or None, wait_ms)]."""
     info, status = state["info"], state["status"]
-    with open(ady_path, encoding="utf-8-sig") as f:
-        ady = json.load(f)
+    ady = ady_path if isinstance(ady_path, dict) else load_ady(ady_path)
     order = check_supported(info, status, ady, experimental)
-    spk = speaker_settings(state, order)
 
     # Round-trip through JSON so sample-rate keys are strings in every backend.
     filters = json.loads(json.dumps(backend.compute_filters(ady)))
-    setting = proto.app_setting_data(
-        ady, filters,
-        crossover={c: spk[c]["crossover"] for c in order},
-        distance={c: spk[c]["distance_m"] for c in order},
-        level={c: spk[c]["level_db"] for c in order})
-    for cid, size in setting["SpConfig"]:
-        if size != spk[cid]["size"]:
-            raise ValueError(f"{cid}: Audyssey wants size {size}, receiver has {spk[cid]['size']}")
+    if settings_source == "ady":
+        setting = proto.app_setting_data(ady, filters, use_saved_settings=True)
+    else:
+        spk = speaker_settings(state, order)
+        setting = proto.app_setting_data(
+            ady, filters,
+            crossover={c: spk[c]["crossover"] for c in order},
+            distance={c: spk[c]["distance_m"] for c in order},
+            level={c: spk[c]["level_db"] for c in order})
+        for cid, size in setting["SpConfig"]:
+            if size != spk[cid]["size"]:
+                raise ValueError(f"{cid}: Audyssey wants size {size}, receiver has {spk[cid]['size']}")
 
     waits = info.get("CoefWaitTime", {})
     plan = [("ENTER_AUDY", proto.build_frame("ENTER_AUDY"), 0)]
@@ -260,31 +325,47 @@ def build_plan(ady_path, state, backend, experimental=False):
     return plan, filters, setting
 
 
-def verify_plan(plan, filters, data_type):
+def verify_plan(plan, filters, data_type, *, target_curve_type=1):
     """Re-split every SET_COEFDT stream and compare it with a fresh encoding."""
     streams = {}
     for label, frame, _ in plan:
-        assert sum(frame[:-1]) & 0xFF == frame[-1], f"{label}: bad checksum"
-        assert struct.unpack(">H", frame[1:3])[0] == len(frame), f"{label}: bad length"
+        if sum(frame[:-1]) & 0xFF != frame[-1]:
+            raise ValueError(f"{label}: bad checksum")
+        if struct.unpack(">H", frame[1:3])[0] != len(frame):
+            raise ValueError(f"{label}: bad length")
         if label.startswith("SET_COEFDT"):
             _, curve, cid, fs, _ = label.split(" ")
             plen = struct.unpack(">H", frame[16:18])[0]
             streams.setdefault((curve, cid, fs), []).append(frame[18:18 + plen])
     for (curve, cid, fs), parts in streams.items():
         expected = proto.encode_coefdt(filters[cid][curve][fs]["raw"], channel=cid, fs=int(fs),
-                                       curve=curve, data_type=data_type)
-        assert b"".join(parts) == expected, f"payload mismatch {curve} {cid} {fs}"
+                                       curve=curve, data_type=data_type, target_curve_type=target_curve_type)
+        if b"".join(parts) != expected:
+            raise ValueError(f"payload mismatch {curve} {cid} {fs}")
     return len(streams)
 
 
 # ---------------------------------------------------------------------- cli
 
 def cmd_plan(args):
-    state = json.load(open(args.state)) if args.state else read_state(args.host)
+    ady = load_ady(args.file)
+    if args.state:
+        with open(args.state, encoding="utf-8-sig") as file:
+            state = json.load(file)
+    else:
+        state = read_state(args.host, port=args.port, settings_source=args.settings,
+                           query_preset=args.preset is not None)
+    if args.preset is not None:
+        require_preset(state["telnet"], args.preset)
+        print(f"Speaker preset {args.preset} (active)")
     if args.save_state:
-        json.dump(state, open(args.save_state, "w"), indent=2)
-    plan, filters, setting = build_plan(args.file, state, load_backend(args.backend), args.experimental)
-    n = verify_plan(plan, filters, state["info"]["DType"])
+        with open(args.save_state, "w", encoding="utf-8") as file:
+            json.dump(state, file, indent=2)
+    plan, filters, setting = build_plan(ady, state, load_backend(args.backend), args.experimental,
+                                        settings_source=args.settings)
+    n = verify_plan(plan, filters, state["info"]["DType"],
+                    target_curve_type=ady.get("enTargetCurveType", 1))
+    print(f"Speaker settings source: {args.settings}")
     for key in ("SpConfig", "Distance", "ChLevel", "Crossover"):
         print(f"  {key:9} {setting[key]}")
     print("  " + "  ".join(f"{k}={setting[k]}" for k in ("AudyDynEq", "AudyDynVol", "AudyEqSet")))
@@ -299,18 +380,47 @@ def cmd_plan(args):
 def cmd_send(args):
     if not args.yes:
         sys.exit("refusing to write to the receiver without --yes (try 'plan' first)")
-    state = read_state(args.host)
-    plan, filters, _ = build_plan(args.file, state, load_backend(args.backend), args.experimental)
-    verify_plan(plan, filters, state["info"]["DType"])
-    prepare_receiver(args.host)
-    cal = Calibration(args.host)
+    ady = load_ady(args.file)
+    backend = load_backend(args.backend)
+    changed_from = None
+    try:
+        if args.preset is not None:
+            current = active_preset(telnet(args.host, ["SPPR ?"]))
+            if current != args.preset:
+                changed_from = current
+                select_preset(args.host, args.preset)
+        state = read_state(args.host, port=args.port, settings_source=args.settings,
+                           query_preset=args.preset is not None)
+        if args.preset is not None:
+            require_preset(state["telnet"], args.preset)
+        plan, filters, _ = build_plan(ady, state, backend, args.experimental,
+                                      settings_source=args.settings)
+        verify_plan(plan, filters, state["info"]["DType"],
+                    target_curve_type=ady.get("enTargetCurveType", 1))
+        prepare_receiver(args.host)
+        if args.preset is not None:
+            require_preset(telnet(args.host, ["SPPR ?"]), args.preset)
+            print(f"Sending to speaker preset {args.preset}")
+        send_plan(args.host, args.port, plan)
+    except (Exception, KeyboardInterrupt):
+        if changed_from is not None:
+            try:
+                select_preset(args.host, changed_from)
+                print(f"Selected original speaker preset {changed_from}", file=sys.stderr)
+            except Exception as error:
+                print(f"Could not restore the original preset selection: {error}", file=sys.stderr)
+        raise
+
+
+def send_plan(host, port, plan):
+    cal = Calibration(host, port)
     entered = False
     try:
         for i, (label, frame, wait) in enumerate(plan):
             time.sleep(wait / 1000)
             print(f"[{i + 1}/{len(plan)}] {label}", flush=True)
-            cal.send(frame, label)
             entered = True
+            cal.send(frame, label)
             time.sleep(0.02)
         print("done")
     except (Exception, KeyboardInterrupt) as e:
@@ -323,14 +433,14 @@ def cmd_send(args):
             except Exception as e2:
                 print(f"could not leave calibration mode ({e2}); run 'exit' or power-cycle the receiver",
                       file=sys.stderr)
-        sys.exit(1)
+        raise
     finally:
         cal.close()
 
 
 def cmd_exit(args):
     """Leave calibration mode (e.g. after an interrupted transfer)."""
-    cal = Calibration(args.host)
+    cal = Calibration(args.host, args.port)
     try:
         cal.send(proto.build_frame("EXIT_AUDMD"), "EXIT_AUDMD")
         print("left calibration mode")
@@ -345,6 +455,11 @@ def main():
         sp = sub.add_parser(name)
         sp.add_argument("file", help=".ady calibration file")
         sp.add_argument("--host", required=True, help="receiver IP address")
+        sp.add_argument("--port", type=int, default=AVR_PORT, help="Audyssey TCP port (default 1256)")
+        sp.add_argument("--preset", type=int, choices=(1, 2),
+                        help="target speaker preset; plan only reads an already active preset")
+        sp.add_argument("--settings", choices=("receiver", "ady"), default="receiver",
+                        help="use current receiver settings or restore settings from the .ady")
         sp.add_argument("--backend", default="meq_design", help="filter design module (default meq_design)")
         sp.add_argument("--experimental", action="store_true", help="allow untested receivers/channels")
         sp.set_defaults(fn=fn)
@@ -354,9 +469,13 @@ def main():
     sub.choices["send"].add_argument("--yes", action="store_true", help="really write to the receiver")
     sp = sub.add_parser("exit", help="leave calibration mode")
     sp.add_argument("--host", required=True)
+    sp.add_argument("--port", type=int, default=AVR_PORT, help="Audyssey TCP port (default 1256)")
     sp.set_defaults(fn=cmd_exit)
     args = p.parse_args()
-    args.fn(args)
+    try:
+        args.fn(args)
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
+        p.exit(1, f"{error}\n")
 
 
 if __name__ == "__main__":

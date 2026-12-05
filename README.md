@@ -7,8 +7,10 @@ calibration to the receiver over the LAN without the mobile app.
 Built to tame a desk panel that rattled between 160 and 300 Hz. The fix was a custom target
 curve on the two channels that excited it, plus a bass shelf to keep the low end full.
 
-> **Status: experimental.** Tested on exactly one receiver: Denon AVR-X1400H (MultEQ XT,
-> FixedA, 5.0, no subwoofer). Anything else is refused unless you pass `--experimental`.
+> **Status: experimental.** The original project tested a Denon AVR-X1400H. A live upload
+> to preset 1 was also verified on a Denon AVR-X1700H (MultEQ XT, FixedA, 5.0, no subwoofer)
+> with receiver speaker settings. The tool checks the live interface version,
+> coefficient format, channel layout and amp assignment before sending.
 > Not affiliated with or endorsed by Audyssey, Denon, Marantz or Masimo. Use at your own risk.
 
 ## What's inside
@@ -42,12 +44,21 @@ python -m venv .venv
    ```
    python avr_transfer.py plan my_edit.ady --host 192.168.1.50
    ```
-   It shows exactly what will be sent: speaker sizes, distances, levels, crossovers and the
-   Dynamic EQ/Volume flags, all taken from the receiver's *current* state, plus all filters.
+   The plan prints the speaker sizes, distances, levels, crossovers and Audyssey flags, and
+   verifies the encoded filter streams. By default, distances, levels and crossovers come
+   from the active receiver preset. Add `--settings ady` to use the file's custom speaker
+   settings when present and the calculated or measured defaults otherwise. The fallback
+   distance comes from the saved measurement report.
 5. **Upload**:
    ```
    python avr_transfer.py send my_edit.ady --host 192.168.1.50 --yes
    ```
+   For receivers with two speaker presets, pass `--preset 1` or `--preset 2` to target the
+   matching slot. `plan` verifies that the requested preset is already active. `send` selects
+   the preset if needed, verifies it, and reads that preset's settings before sending.
+   Omitting `--preset` uses the active preset as before. Use `--port` if the receiver
+   advertises an Audyssey TCP port other than 1256.
+
    It takes 1–2 minutes and the receiver is muted meanwhile. If the transfer is interrupted,
    run `python avr_transfer.py exit --host ...`, then send again.
 
@@ -59,7 +70,7 @@ python -m venv .venv
 - **MultEQ XT filters are coarse in the bass.** 512 taps can't follow narrow notches below
   ~300 Hz. Expect a broad dip a bit wider than what you drew. The editor shows your target,
   `avr_transfer.py plan` shows what the filter will really do.
-- A transfer re-sends distances/levels/crossovers as the receiver reports them. For "Large"
+- By default, a transfer re-sends distances/levels/crossovers as the receiver reports them. For "Large"
   speakers the crossover is sent as full range, like the app does. The receiver may afterwards
   report odd values such as `TRR` for that setting.
 - Not supported: subwoofers, MultEQ XT32, MultEQ (basic), float-coefficient receivers, more

@@ -81,10 +81,12 @@ def build_frame(command, params=b"", seq=0, last=0):
 
 def parse_frame(data):
     """Parse a receiver reply ('R' frame). Returns dict(command, seq, last, cipher, params, length, checksum_ok)."""
-    if not data or data[0] != ord("R"):
+    if not data or len(data) < 19 or data[0] != ord("R"):
         return None
     total, seq, last = struct.unpack(">HBB", data[1:5])
     plen, = struct.unpack(">H", data[16:18])
+    if total != len(data) or plen + 19 != total:
+        return None
     params = data[18:18 + plen]
     return {"command": data[5:15].decode("ascii", "replace"), "seq": seq, "last": last, "cipher": data[15],
             "params": params, "length": total,
@@ -230,12 +232,20 @@ def setdat_packets(setting, four_sw_model=False):
     return packets
 
 
-def crossover_code(speaker_size, cutoff_hz):
-    """Default crossover for receivers up to model year 2019: Large -> "F", Small -> from the speaker cutoff."""
+def crossover_code_from_hz(value):
+    """Convert a Telnet crossover frequency to the SET_SETDAT string."""
+    if value not in (40, 60, 70, 80, 90, 100, 110, 120, 150, 180, 200, 250):
+        raise ValueError(f"unsupported receiver crossover frequency: {value} Hz")
+    return str(value // 10 if value >= 100 else value)
+
+
+def crossover_code(speaker_size, cutoff_hz, *, has_180hz=False):
+    """Return the default crossover from the calculated speaker size and cutoff."""
     if speaker_size == "Large":
         return "F"
+    upper = ((165, "15"), (190, "18"), (225, "20")) if has_180hz else ((175, "15"), (225, "20"))
     for hi, code in ((30, "F"), (50, "40"), (70, "60"), (85, "80"), (95, "90"), (105, "10"),
-                     (115, "11"), (135, "12"), (175, "15"), (225, "20")):
+                     (115, "11"), (135, "12"), *upper):
         if 0 < cutoff_hz <= hi:
             return code
     return "25" if cutoff_hz > 225 else "U"
@@ -254,24 +264,46 @@ def app_level(trim_db, trim_adjust=0.0):
     return max(-12.0, min(12.0, f + 0.0))
 
 
-def app_setting_data(ady, filters, crossover=None, distance=None, level=None):
+def app_setting_data(ady, filters, crossover=None, distance=None, level=None, *, use_saved_settings=False):
     """The SET_SETDAT values the app sends for an .ady and a design result (compute_filters dict structure).
 
-    crossover/distance/level: optional {commandId: value} overrides (e.g. the receiver's current state).
+    When requested, prefer saved custom values. The named overrides still take precedence.
     """
-    chans = [c["commandId"] for c in ady["detectedChannels"]]
-    size = {"Large": "L", "Small": "S"}
-    xo = {cid: crossover_code(filters[cid]["speakerSize"], filters[cid]["cutoffHz"]) for cid in chans}
+    channels = {c["commandId"]: c for c in ady["detectedChannels"]}
+    sizes = {cid: {"Large": "L", "Small": "S"}.get(filters[cid]["speakerSize"], "S") for cid in channels}
+    xo = {cid: crossover_code(filters[cid]["speakerSize"], filters[cid]["cutoffHz"]) for cid in channels}
+    dist = {cid: filters[cid]["appDistanceM"] for cid in channels}
+    lev = {cid: filters[cid]["appLevelDb"] for cid in channels}
+    if use_saved_settings:
+        # The X1700H uses the app's FY20–FY22 crossover table.
+        has_180hz = ady.get("targetModelName") == "Denon AVR-X1700H"
+        for cid, channel in channels.items():
+            sizes[cid] = channel.get("customSpeakerType") or sizes[cid]
+            if sizes[cid] not in ("S", "L"):
+                raise ValueError(f"{cid}: unsupported saved speaker type {sizes[cid]!r}")
+            default_crossover = crossover_code(filters[cid]["speakerSize"],
+                                               filters[cid]["cutoffHz"], has_180hz=has_180hz)
+            xo[cid] = str(channel.get("customCrossover") or default_crossover)
+            if xo[cid] not in {"F", "40", "60", "70", "80", "90", "10", "11", "12", "15", "18", "20", "25"}:
+                raise ValueError(f"{cid}: unsupported saved crossover {xo[cid]!r}")
+            if channel.get("customDistance") is not None:
+                meters = float(str(channel["customDistance"]).replace(",", "."))
+                if not math.isfinite(meters):
+                    raise ValueError(f"{cid}: invalid saved distance")
+                dist[cid] = java_round(max(0.0, min(18.0, meters)) * 100.0) / 100.0
+            if channel.get("customLevel") is not None:
+                db = float(channel["customLevel"])
+                if not math.isfinite(db):
+                    raise ValueError(f"{cid}: invalid saved level")
+                lev[cid] = app_level(db)
     xo.update(crossover or {})
-    dist = {cid: filters[cid]["appDistanceM"] for cid in chans}
     dist.update(distance or {})
-    lev = {cid: filters[cid]["appLevelDb"] for cid in chans}
     lev.update(level or {})
     return {
         "AmpAssign": AMP_ASSIGN_NAMES[ady.get("enAmpAssignType", 0)], "AssignBin": ady.get("ampAssignInfo", ""),
-        "SpConfig": [(cid, size.get(filters[cid]["speakerSize"], "S")) for cid in chans],
-        "Distance": [(cid, dist[cid]) for cid in chans], "ChLevel": [(cid, lev[cid]) for cid in chans],
-        "Crossover": [(cid, xo[cid]) for cid in chans],
+        "SpConfig": list(sizes.items()),
+        "Distance": list(dist.items()), "ChLevel": list(lev.items()),
+        "Crossover": list(xo.items()),
         "AudyFinFlg": "NotFin", "AudyDynEq": bool(ady.get("dynamicEq", True)), "AudyEqRef": 0,
         "AudyDynVol": bool(ady.get("dynamicVolume", False)), "AudyDynSet": "M", "AudyMultEq": True,
         "AudyEqSet": "Audy", "AudyLfc": bool(ady.get("lfc", False)), "AudyLfcLev": 4, "SWSetup": None,
