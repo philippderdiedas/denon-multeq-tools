@@ -63,6 +63,31 @@ class TransferTests(unittest.TestCase):
         _, _, setting = transfer.build_plan(ady, state, backend, settings_source="ady")
         self.assertEqual(setting["Crossover"], [("FL", "18")])
 
+    def test_saved_settings_pick_the_apps_crossover_table_by_model(self):
+        ady, state, backend = fixture()
+        del ady["detectedChannels"][0]["customCrossover"]
+        for model, expected in (("Denon AVR-X1400H", "20"), ("Marantz SR6014", "18")):
+            ady["targetModelName"] = model
+            _, _, setting = transfer.build_plan(ady, state, backend, settings_source="ady")
+            self.assertEqual(setting["Crossover"], [("FL", expected)])
+        ady["targetModelName"] = "Denon AVR-X1800H"
+        with self.assertRaisesRegex(ValueError, "not implemented"):
+            transfer.build_plan(ady, state, backend, settings_source="ady")
+        ady["detectedChannels"][0]["customCrossover"] = "12"
+        _, _, setting = transfer.build_plan(ady, state, backend, settings_source="ady")
+        self.assertEqual(setting["Crossover"], [("FL", "12")])
+
+    def test_receiver_crossover_uses_setdat_codes(self):
+        self.assertEqual([protocol.crossover_code_from_hz(hz) for hz in (40, 80, 120, 180, 250)],
+                         ["40", "80", "12", "18", "25"])
+
+    def test_headphones_block_the_transfer_in_either_format(self):
+        ady, state, backend = fixture()
+        for flag in (True, "true"):
+            state["status"]["HPPlug"] = flag
+            with self.assertRaisesRegex(ValueError, "unplug headphones"):
+                transfer.build_plan(ady, state, backend)
+
     def test_receiver_settings_remain_default(self):
         ady, state, backend = fixture()
         _, _, setting = transfer.build_plan(ady, state, backend)

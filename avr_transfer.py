@@ -225,14 +225,15 @@ def check_supported(info, status, ady, experimental):
     if interface is not None:
         try:
             supported = Decimal(str(interface)) == Decimal("0.08")
-            matches = file_interface is None or Decimal(str(file_interface)) == Decimal(str(interface))
+            matches = file_interface in (None, "") or Decimal(str(file_interface)) == Decimal(str(interface))
         except InvalidOperation as error:
             raise ValueError(f"invalid Audyssey interface version: receiver {interface}, .ady {file_interface}") from error
         if not (supported and matches):
             raise ValueError(f"Audyssey interface mismatch: receiver {interface}, .ady {file_interface}")
     if "Auro" in info and "auro" in ady and info["Auro"] != ady["auro"]:
         raise ValueError("the receiver and .ady disagree on Auro support")
-    if status.get("HPPlug") is True:
+    # The receiver may report the flag as a JSON boolean or as the string "true"
+    if str(status.get("HPPlug")).lower() == "true":
         raise ValueError("unplug headphones from the receiver before transferring a calibration")
     if info.get("EQType") != "MultEQXT":
         problems.append(f"MultEQ type {info.get('EQType')} (only MultEQXT is implemented)")

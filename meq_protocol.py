@@ -239,6 +239,36 @@ def crossover_code_from_hz(value):
     return str(value // 10 if value >= 100 else value)
 
 
+# Model groups the app (MultEqData.getCrossover) uses to pick the default crossover table.
+FY20_TO_FY22_MODELS = frozenset((
+    "Denon AVR-S750H", "Denon AVR-S950H", "Denon AVR-X1600H", "Denon AVR-X2600H", "Denon AVR-X3600H",
+    "Marantz NR1710", "Marantz SR5014", "Marantz SR6014",
+    "Denon AVR-S960H", "Denon AVR-X2700H", "Denon AVR-X3700H", "Denon AVC-X3700H", "Denon AVR-X4700H",
+    "Denon AVC-X4700H", "Denon AVR-X6700H", "Denon AVC-X6700H", "Denon AVR-A110", "Denon AVC-A110",
+    "Marantz NR1711", "Marantz SR5015", "Marantz SR6015", "Marantz SR7015", "Marantz SR8015", "Marantz AV7706",
+    "Denon AVR-S760H", "Denon AVR-X1700H",
+    "Denon AVR-X8500H", "Denon AVC-X8500H", "Marantz AV8805",
+))
+FY23_OR_NEWER_MODELS = frozenset((
+    "Marantz AV 10", "Denon AVR-A1H", "Denon AVC-A1H",
+    "Denon AVR-S970H", "Denon AVR-X2800H", "Denon AVR-X3800H", "Denon AVC-X3800H", "Denon AVR-X4800H",
+    "Denon AVC-X4800H", "Marantz CINEMA 70s", "Marantz CINEMA 60", "Marantz CINEMA 50", "Marantz CINEMA 40",
+    "Denon AVR-S770H", "Denon AVR-X1800H", "Denon AVC-X6800H", "Denon AVR-X6800H", "Marantz CINEMA 30",
+    "Denon AVR-A10H", "Denon AVC-A10H",
+    "Denon AVR-S980H", "Denon AVR-X2900H", "Denon AVR-X3900H", "Denon AVC-X3900H",
+    "Marantz CINEMA 70s SERIES 2", "Marantz CINEMA 60 SERIES 2", "Marantz CINEMA 50 SERIES 2",
+))
+FY23_OR_NEWER_PREFIXES = ("Marantz AV 20", "Marantz AV 30", "Denon AVC-X2850H")
+
+
+def crossover_table(model):
+    """Which default crossover table the app uses for a model: 'fy19', 'fy20' (adds 180 Hz) or 'fy23'."""
+    model = model or ""
+    if model in FY23_OR_NEWER_MODELS or model.startswith(FY23_OR_NEWER_PREFIXES):
+        return "fy23"
+    return "fy20" if model in FY20_TO_FY22_MODELS else "fy19"
+
+
 def crossover_code(speaker_size, cutoff_hz, *, has_180hz=False):
     """Return the default crossover from the calculated speaker size and cutoff."""
     if speaker_size == "Large":
@@ -275,15 +305,20 @@ def app_setting_data(ady, filters, crossover=None, distance=None, level=None, *,
     dist = {cid: filters[cid]["appDistanceM"] for cid in channels}
     lev = {cid: filters[cid]["appLevelDb"] for cid in channels}
     if use_saved_settings:
-        # The X1700H uses the app's FY20–FY22 crossover table.
-        has_180hz = ady.get("targetModelName") == "Denon AVR-X1700H"
+        model = ady.get("targetModelName")
+        table = crossover_table(model)
         for cid, channel in channels.items():
             sizes[cid] = channel.get("customSpeakerType") or sizes[cid]
             if sizes[cid] not in ("S", "L"):
                 raise ValueError(f"{cid}: unsupported saved speaker type {sizes[cid]!r}")
-            default_crossover = crossover_code(filters[cid]["speakerSize"],
-                                               filters[cid]["cutoffHz"], has_180hz=has_180hz)
-            xo[cid] = str(channel.get("customCrossover") or default_crossover)
+            if channel.get("customCrossover"):
+                xo[cid] = str(channel["customCrossover"])
+            elif table == "fy23" and filters[cid]["speakerSize"] != "Large":
+                raise ValueError(f"{cid}: the default crossover table for {model} is not implemented; "
+                                 "set a custom crossover in the .ady or use --settings receiver")
+            else:
+                xo[cid] = crossover_code(filters[cid]["speakerSize"], filters[cid]["cutoffHz"],
+                                         has_180hz=table == "fy20")
             if xo[cid] not in {"F", "40", "60", "70", "80", "90", "10", "11", "12", "15", "18", "20", "25"}:
                 raise ValueError(f"{cid}: unsupported saved crossover {xo[cid]!r}")
             if channel.get("customDistance") is not None:

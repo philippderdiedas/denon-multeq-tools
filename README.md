@@ -10,7 +10,8 @@ curve on the two channels that excited it, plus a bass shelf to keep the low end
 > **Status: experimental.** The original project tested a Denon AVR-X1400H. A live upload
 > to preset 1 was also verified on a Denon AVR-X1700H (MultEQ XT, FixedA, 5.0, no subwoofer)
 > with receiver speaker settings. The tool checks the live interface version,
-> coefficient format, channel layout and amp assignment before sending.
+> coefficient format, channel layout and amp assignment before sending. Other EQ types,
+> coefficient formats and channels are refused unless you pass `--experimental`.
 > Not affiliated with or endorsed by Audyssey, Denon, Marantz or Masimo. Use at your own risk.
 
 ## What's inside
